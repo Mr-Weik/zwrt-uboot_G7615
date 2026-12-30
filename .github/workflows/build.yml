@@ -11,7 +11,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CROSS_COMPILE: aarch64-linux-gnu-
@@ -80,3 +80,24 @@ jobs:
             src/out/zwrt-bootctl-linux-arm64
             src/out/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          TAG="g7615-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_ID}"
+          UPSTREAM_SHORT="$(git -C src rev-parse --short=7 HEAD)"
+          gh release create "$TAG" \
+            src/out/*.uimg \
+            src/out/zwrt-uboot-install-* \
+            src/out/zwrt-bootctl-linux-arm64 \
+            src/out/SHA256SUMS.txt \
+            --title "ZWRT U-Boot G7615 (${UPSTREAM_SHORT})" \
+            --notes "Automated build of fxfall/zwrt-uboot@${UPSTREAM_SHORT} for ZTE G7615 V1 (ZX279132).
+
+          Artifacts:
+          - zwrt-uboot-install-g7615: static ARM64 single-file installer (run --check / --flash / --uninstall / --rollback on device)
+          - g7615-zx279132-uboot*.uimg: standalone U-Boot image
+          - zwrt-bootctl-linux-arm64: bootctl helper
+          - SHA256SUMS.txt: checksums"
