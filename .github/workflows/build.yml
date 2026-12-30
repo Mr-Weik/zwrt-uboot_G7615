@@ -89,6 +89,7 @@ jobs:
           TAG="g7615-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_ID}"
           UPSTREAM_SHORT="$(git -C src rev-parse --short=7 HEAD)"
           gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             src/out/*.uimg \
             src/out/zwrt-uboot-install-* \
             src/out/zwrt-bootctl-linux-arm64 \
