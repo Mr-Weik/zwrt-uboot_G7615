@@ -1,21 +1,45 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-G7615 V1 (ZX279132) online stock-firmware restore from ZWRT U-Boot Failsafe.
+G7615 V1 (ZX279132) one-key FULL stock restore from ZWRT U-Boot Failsafe.
 
 Works with a ZWRT U-Boot that carries the "oem restore gate" patch:
   POST /oem-unlock   confirm=RESTORE-OEM&sha256=<sha256 of mtd1 image>
   POST /oem-lock
-  POST /flash-write  confirm=<sha8>&off=0&max=0x300000&async=1
+  POST /flash-write  confirm=<sha8>&off=..&max=..&async=1
   GET  /flash-status
-  GET  /dump?off=..&len=.. / GET /dump?target=mtd1-uboot
+  GET  /dump?off=..&len=..
+  POST /reboot
 
-Restore sequence (same as the 2026-12-23 proven stock recovery):
-  1. kernel     upgrade.bin[0x22E004C..]  (0x67F284 B) -> 0x07700000, erase window 0x01000000
-  2. framework  upgrade.bin[0x0000000..]  (0x22E0000 B) -> 0x01700000, erase window 0x03000000
-  3. usercfg    mtd5-usercfg.bin          (0x00800000 B) -> 0x00D00000, erase window 0x00800000
-  4. mtd1-uboot mtd1-uboot.bin            (0x00300000 B) -> 0x00000000, erase window 0x00300000
-     (always last: it removes ZWRT hooks/slots and restores the stock U-Boot + stock env)
+Why the full set: the official ZTE package only updates the boot chain
+(kernel1 / framework / usercfg / u-boot).  The rest of the stock partitions
+(plugin_data, framework1, kernel2, dbus, wlan, parameter tags, others) must
+also be written back from the pre-ZWRT backup, otherwise ZWRT leftovers break
+stock services (for example the stock web UI lives in plugin apps).
+
+Physical layout written (G7615 V1 stock NAND, 256 MiB, 128 KiB erase blocks):
+
+  #  name           backup file             flash off    erase window
+  1  plugin_data    mtd11-plugin.bin        0x09700000   0x06800000  (104 MiB)
+  2  framework1     mtd7-framework1.bin     0x08700000   0x01000000  ( 16 MiB)
+  3  kernel2        mtd10-kernel2.bin       0x04700000   0x03000000  ( 48 MiB)
+  4  kernel1        mtd9-kernel1.bin        0x01700000   0x03000000  ( 48 MiB)
+  5  framework      mtd6-framework.bin      0x07700000   0x01000000  ( 16 MiB)
+  6  dbus           mtd8-dbus.bin           0x01500000   0x00200000  (  2 MiB)
+  7  usercfg        mtd5-usercfg.bin        0x00d00000   0x00800000  (  8 MiB)
+  -- /oem-unlock (bound to mtd1 sha256) --
+  8  wlan           mtd4-wlan.bin           0x00900000   0x00400000  (  4 MiB)
+  9  parameter tags mtd3-tags.bin           0x00500000   0x00400000  (  4 MiB)
+ 10  others         mtd2-others.bin         0x00300000   0x00200000  (  2 MiB)
+ 11  u-boot (LAST)  mtd1-uboot.bin          0x00000000   0x00300000  (  3 MiB)
+  -- /oem-lock, reboot --
+
+kernel1/kernel2 dumps already contain rootfs1/rootfs2 (mtd12/mtd13 are
+sub-ranges of them), so they are not written separately.
+
+Bad blocks are skipped by the U-Boot raw writer exactly like the original
+stock dump (logical blocks -> good physical blocks); the readback check
+compares the compacted stream and tolerates the trailing unmapped blocks.
 
 Requires Python 3.7+ (standard library only).
 """
@@ -32,16 +56,25 @@ import urllib.parse
 import urllib.request
 import uuid
 
-# --- Known stock data layout (G7615 V1, firmware V2.0.0P1N51) ----------------
-EXPECTED_PKG_SIZE = 0x2B1F2D0
-EXPECTED_PKG_MD5 = "efce3af5672b9f46df2bca3123dc3a3f"
+ERASE_BLK = 0x20000  # 128 KiB
 
-KERNEL_SLICE = ("kernel", 0x22E004C, 0x67F284, 0x07700000, 0x01000000)
-FRAMEWORK_SLICE = ("framework", 0x0000000, 0x22E0000, 0x01700000, 0x03000000)
-USERCFG_LAYOUT = ("usercfg", 0x00D00000, 0x00800000)
-UBOOT_LAYOUT = ("mtd1-uboot", 0x00000000, 0x00300000)
+# (name, file, flash_off, erase_len, expected_md5)
+STEPS = [
+    ("plugin_data",    "mtd11-plugin.bin",    0x09700000, 0x06800000, "4c2b477612bd8d21c050886b6acf6737"),
+    ("framework1",     "mtd7-framework1.bin", 0x08700000, 0x01000000, "e19a15949c476421958b3ea135bebd12"),
+    ("kernel2",        "mtd10-kernel2.bin",   0x04700000, 0x03000000, "94388247c3fcad9de100d2aadb0d293e"),
+    ("kernel1",        "mtd9-kernel1.bin",    0x01700000, 0x03000000, "fd2ecd5e1c582f7a5398f1df97c92286"),
+    ("framework",      "mtd6-framework.bin",  0x07700000, 0x01000000, "8e066d07bee65d70f67e40c69f3c55bb"),
+    ("dbus",           "mtd8-dbus.bin",       0x01500000, 0x00200000, "75df176beb6392a21362bc678528d2cd"),
+    ("usercfg",        "mtd5-usercfg.bin",    0x00d00000, 0x00800000, "1d597f84a98af941240a8bc760082d69"),
+    ("wlan",           "mtd4-wlan.bin",       0x00900000, 0x00400000, "3cd6c48c676357f8228bbfb643f53592"),
+    ("parameter tags", "mtd3-tags.bin",       0x00500000, 0x00400000, "2a770d942a788728d81cef3bccaa2dbe"),
+    ("others",         "mtd2-others.bin",     0x00300000, 0x00200000, "9bfb65695a1c134d23f040a91fd191f6"),
+    ("u-boot",         "mtd1-uboot.bin",      0x00000000, 0x00300000, "a441b78c8eed97b59e823b6af27ed014"),
+]
+UBOOT_STEP = STEPS[-1]
 
-CHUNK = 256 * 1024
+CHUNK = 1024 * 1024
 SEND_CHUNK = 1024 * 1024
 
 
@@ -140,7 +173,7 @@ def upload_image(host, filename, data, label):
             conn.send(data[off:off + SEND_CHUNK])
             sent += min(SEND_CHUNK, len(data) - off)
             pct = int(sent * 100 / len(data))
-            if pct >= last_pct + 10:
+            if pct >= last_pct + 20:
                 last_pct = pct
                 log("  upload %3d%% (%.1fs)" % (pct, time.time() - t0))
         conn.send(tail)
@@ -194,7 +227,7 @@ def flash_and_wait(host, label, data, off, max_len):
         st = get_json(host, "/flash-status", timeout=30)
         if st.get("active"):
             pct = int(st.get("pct", 0))
-            if pct >= last_pct + 5 or pct == 100:
+            if pct >= last_pct + 10 or pct == 100:
                 last_pct = pct
                 log("  flash %3d%% (%s/%s blks, %.0fs)"
                     % (pct, st.get("done_blks"), st.get("total_blks"), time.time() - t0))
@@ -207,12 +240,14 @@ def flash_and_wait(host, label, data, off, max_len):
         raise RestoreError("%s: flash failed: %r" % (label, st))
 
 
-def verify_region(host, label, expected, off=None, max_len=None, target=None):
-    """Read back via /dump and compare with expected data (0xff after image tail)."""
-    if target:
-        path = "/dump?target=%s" % urllib.parse.quote(target)
-    else:
-        path = "/dump?off=0x%x&len=0x%x" % (off, max_len)
+def verify_region(host, label, expected, off, max_len):
+    """Read back via /dump and compare with the logical backup image.
+
+    /dump returns the compacted stream of good erase blocks, so its length can
+    be smaller than the erase window when the partition has bad blocks.  The
+    missing trailing blocks are expected to be unmapped padding and are skipped.
+    """
+    path = "/dump?off=0x%x&len=0x%x" % (off, max_len)
     url = "http://%s%s" % (host, path)
     log("[%s] verifying via %s ..." % (label, path))
     req = urllib.request.Request(url, headers={"Connection": "close"}, method="GET")
@@ -222,14 +257,18 @@ def verify_region(host, label, expected, off=None, max_len=None, target=None):
     first_bad = None
     first_got = None
     t0 = time.time()
+    cl = None
     try:
         with urllib.request.urlopen(req, timeout=600) as resp:
             cl_s = resp.headers.get("Content-Length")
             if cl_s is None:
                 raise RestoreError("%s: /dump has no Content-Length" % label)
             cl = int(cl_s)
-            if cl < exp_len:
-                raise RestoreError("%s: /dump returned %d bytes, less than image %d bytes"
+            if cl > exp_len:
+                raise RestoreError("%s: /dump returned %d bytes, more than image %d bytes"
+                                   % (label, cl, exp_len))
+            if cl < exp_len and (exp_len - cl) % ERASE_BLK != 0:
+                raise RestoreError("%s: /dump returned %d bytes (not block-aligned shortfall from %d)"
                                    % (label, cl, exp_len))
             while True:
                 chunk = resp.read(CHUNK)
@@ -237,14 +276,14 @@ def verify_region(host, label, expected, off=None, max_len=None, target=None):
                     break
                 if done + len(chunk) > cl:
                     chunk = chunk[:cl - done]
-                for i, b in enumerate(chunk):
-                    idx = done + i
-                    e = expected[idx] if idx < exp_len else 0xFF
-                    if b != e:
-                        bad += 1
-                        if first_bad is None:
-                            first_bad = idx
-                            first_got = b
+                exp_chunk = expected[done:done + len(chunk)]
+                if chunk != exp_chunk:
+                    for i, (b, e) in enumerate(zip(chunk, exp_chunk)):
+                        if b != e:
+                            bad += 1
+                            if first_bad is None:
+                                first_bad = done + i
+                                first_got = b
                 done += len(chunk)
                 if done >= cl:
                     break
@@ -256,79 +295,46 @@ def verify_region(host, label, expected, off=None, max_len=None, target=None):
         raise RestoreError("%s: short read %d/%d" % (label, done, cl))
     if bad:
         raise RestoreError("%s: VERIFY MISMATCH: %d bytes differ, first at 0x%x (got 0x%02x, want 0x%02x)"
-                           % (label, bad, first_bad, first_got,
-                              expected[first_bad] if first_bad < exp_len else 0xFF))
-    log("[%s] verify OK: %d bytes match%s (%.1fs)"
-        % (label, cl, "" if cl == exp_len else " (tail is 0xff)", time.time() - t0))
+                           % (label, bad, first_bad, first_got, expected[first_bad]))
+    tail_missing = exp_len - cl
+    log("[%s] verify OK: %d/%d bytes match%s (%.1fs)"
+        % (label, cl, exp_len,
+           "" if not tail_missing else
+           " (%d trailing block(s) unmapped after bad blocks, skipped)" % (tail_missing // ERASE_BLK),
+           time.time() - t0))
 
 
 def load_inputs(args):
-    try:
-        pkg = open(args.package, "rb").read()
-    except OSError as exc:
-        raise RestoreError("cannot read package: %s" % exc)
-    if len(pkg) != EXPECTED_PKG_SIZE:
-        raise RestoreError("unexpected package size %d (0x%x), want %d (0x%x)"
-                           % (len(pkg), len(pkg), EXPECTED_PKG_SIZE, EXPECTED_PKG_SIZE))
-    got_md5 = md5_hex(pkg)
-    if got_md5 != EXPECTED_PKG_MD5:
-        raise RestoreError("unexpected package md5 %s, want %s"
-                           % (got_md5, EXPECTED_PKG_MD5))
-
-    def slice_of(spec):
-        name, src_off, length, dst_off, dst_max = spec
-        end = src_off + length
-        if end > len(pkg):
-            raise RestoreError("%s slice out of package range" % name)
-        data = pkg[src_off:end]
-        log("  %-9s <- package[0x%07x..0x%07x) %9d B md5=%s sha256=%s"
-            % (name, src_off, end, len(data), md5_hex(data), sha256_hex(data)[:16]))
-        return name, data, dst_off, dst_max
-
-    log("Package OK: %s (%d B, md5=%s)" % (os.path.basename(args.package), len(pkg), got_md5))
-    steps = [slice_of(KERNEL_SLICE), slice_of(FRAMEWORK_SLICE)]
-
-    uboot = open(args.uboot, "rb").read()
-    if len(uboot) != UBOOT_LAYOUT[2]:
-        raise RestoreError("mtd1 image size %d (0x%x), want %d (0x%x)"
-                           % (len(uboot), len(uboot), UBOOT_LAYOUT[2], UBOOT_LAYOUT[2]))
-    log("  %-9s <- %s %9d B md5=%s sha256=%s"
-        % (UBOOT_LAYOUT[0], os.path.basename(args.uboot), len(uboot),
-           md5_hex(uboot), sha256_hex(uboot)))
-
-    usercfg = None
-    if not args.skip_usercfg:
-        if args.usercfg:
-            usercfg = open(args.usercfg, "rb").read()
-            if len(usercfg) != USERCFG_LAYOUT[2]:
-                raise RestoreError("usercfg image size %d (0x%x), want %d (0x%x)"
-                                   % (len(usercfg), len(usercfg),
-                                      USERCFG_LAYOUT[2], USERCFG_LAYOUT[2]))
-            log("  %-9s <- %s %9d B md5=%s sha256=%s"
-                % (USERCFG_LAYOUT[0], os.path.basename(args.usercfg), len(usercfg),
-                   md5_hex(usercfg), sha256_hex(usercfg)))
-            steps.append((USERCFG_LAYOUT[0], usercfg,
-                          USERCFG_LAYOUT[1], USERCFG_LAYOUT[2]))
-        else:
-            raise RestoreError("provide --usercfg <mtd5-usercfg.bin> or use --skip-usercfg")
-
-    return steps, uboot
+    bdir = args.backup_dir
+    loaded = []
+    log("Backup dir: %s" % bdir)
+    for name, fname, off, max_len, exp_md5 in STEPS:
+        path = os.path.join(bdir, fname)
+        try:
+            data = open(path, "rb").read()
+        except OSError as exc:
+            raise RestoreError("cannot read %s: %s" % (path, exc))
+        if len(data) != max_len:
+            raise RestoreError("%s: size %d (0x%x), want %d (0x%x)"
+                               % (fname, len(data), len(data), max_len, max_len))
+        got_md5 = md5_hex(data)
+        if got_md5 != exp_md5:
+            raise RestoreError("%s: md5 %s does not match expected backup md5 %s"
+                               % (fname, got_md5, exp_md5))
+        log("  %-15s <- %-22s %10d B md5=%s"
+            % (name, fname, len(data), got_md5))
+        loaded.append((name, data, off, max_len))
+    return loaded
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Restore ZTE G7615 V1 stock firmware from ZWRT U-Boot Failsafe "
+        description="One-key FULL stock restore for ZTE G7615 V1 from ZWRT U-Boot Failsafe "
                     "(requires the OEM restore gate patch).")
     ap.add_argument("--host", default="192.168.1.1",
                     help="U-Boot Failsafe IP (default 192.168.1.1)")
-    ap.add_argument("--package", required=True,
-                    help="stock upgrade package G7615&G7610_V2.0.0P1N51_FlashV5_UPGRADE_BOOTLDR_ALL.bin")
-    ap.add_argument("--uboot", required=True,
-                    help="stock mtd1-uboot.bin (3 MiB, from your own backup)")
-    ap.add_argument("--usercfg", default="",
-                    help="stock mtd5-usercfg.bin (8 MiB, from your own backup)")
-    ap.add_argument("--skip-usercfg", action="store_true",
-                    help="do not write usercfg (stock boots with default credentials)")
+    ap.add_argument("--backup-dir", required=True,
+                    help="directory with the full stock backup (mtd1..mtd11 .bin files)")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip readback verification after each write")
     ap.add_argument("--no-reboot", action="store_true",
@@ -339,16 +345,17 @@ def main():
                     help="skip the interactive confirmation")
     args = ap.parse_args()
 
-    log("=== G7615 V1 stock restore (OEM U-Boot gate) ===")
-    steps, uboot = load_inputs(args)
+    log("=== G7615 V1 FULL stock restore (OEM U-Boot gate) ===")
+    steps = load_inputs(args)
+    uboot = [st for st in steps if st[0] == UBOOT_STEP[0]][0][1]
 
     log("")
-    log("Plan:")
-    for name, data, dst_off, dst_max in steps:
-        log("  %-10s %9d B -> off 0x%08x, erase window 0x%08x"
-            % (name, len(data), dst_off, dst_max))
-    log("  %-10s %9d B -> off 0x%08x, erase window 0x%08x  (LAST, removes ZWRT hooks/slots)"
-        % (UBOOT_LAYOUT[0], len(uboot), UBOOT_LAYOUT[1], UBOOT_LAYOUT[2]))
+    log("Plan (11 stock partitions, %.1f MiB written):" % (sum(len(s[1]) for s in steps) / 1048576.0))
+    for name, data, off, max_len in steps:
+        log("  %-15s %10d B -> off 0x%08x, erase window 0x%08x%s"
+            % (name, len(data), off, max_len,
+               "  (LAST, after /oem-unlock)" if name == UBOOT_STEP[0] else
+               "  (after /oem-unlock)" if off < 0x00d00000 and name != UBOOT_STEP[0] else ""))
 
     if args.dry_run:
         log("Dry run only; nothing sent to the device.")
@@ -370,44 +377,43 @@ def main():
 
     if not args.yes:
         log("")
-        log("WARNING: this overwrites kernel/framework/usercfg and finally mtd1 (stock U-Boot).")
+        log("WARNING: this overwrites ALL 11 stock partitions from the backup, including mtd1 at the end.")
         log("Write mtd1 is the LAST step. Do NOT power off during flashing.")
         if input("Type RESTORE to continue: ").strip() != "RESTORE":
             log("Cancelled.")
             return 1
 
-    for name, data, dst_off, dst_max in steps:
+    unlocked = False
+    for name, data, off, max_len in steps:
+        if off < 0x00d00000 and not unlocked:
+            ub_sha = sha256_hex(uboot)
+            log("")
+            log("[oem] unlocking low-flash stock windows for mtd1 sha256=%s" % ub_sha)
+            r = post_form(args.host, "/oem-unlock",
+                          {"confirm": "RESTORE-OEM", "sha256": ub_sha})
+            if not r.get("ok") or not r.get("oem_unlock"):
+                raise RestoreError("oem-unlock rejected: %r" % r)
+            log("[oem] gate unlocked: %r" % r)
+            unlocked = True
         log("")
-        flash_and_wait(args.host, name, data, dst_off, dst_max)
+        flash_and_wait(args.host, name, data, off, max_len)
         if not args.no_verify:
-            verify_region(args.host, name, data, off=dst_off, max_len=dst_max)
+            verify_region(args.host, name, data, off, max_len)
+
+    if unlocked:
+        try:
+            post_form(args.host, "/oem-lock", {})
+        except Exception:
+            pass
 
     log("")
-    ub_sha = sha256_hex(uboot)
-    log("[mtd1-uboot] unlock OEM gate for sha256=%s" % ub_sha)
-    r = post_form(args.host, "/oem-unlock",
-                  {"confirm": "RESTORE-OEM", "sha256": ub_sha})
-    if not r.get("ok") or not r.get("oem_unlock"):
-        raise RestoreError("oem-unlock rejected: %r" % r)
-    log("[mtd1-uboot] gate unlocked: %r" % r)
-
-    flash_and_wait(args.host, UBOOT_LAYOUT[0], uboot,
-                   UBOOT_LAYOUT[1], UBOOT_LAYOUT[2])
-    if not args.no_verify:
-        verify_region(args.host, UBOOT_LAYOUT[0], uboot, target=UBOOT_LAYOUT[0])
-    try:
-        post_form(args.host, "/oem-lock", {})
-    except Exception:
-        pass
-
-    log("")
-    log("ALL WRITES VERIFIED. Stock U-Boot/kernel/framework/usercfg are on flash.")
+    log("ALL 11 PARTITIONS WRITTEN AND VERIFIED. Full stock flash restored.")
     if not args.no_reboot:
         try:
             post_form(args.host, "/reboot", {})
         except Exception as exc:
             log("reboot request returned: %s (device may already be rebooting)" % exc)
-        log("Rebooting into stock firmware ... wait ~30-60s, then check 192.168.1.1.")
+        log("Rebooting into stock firmware ... wait ~30-90s, then check 192.168.1.1.")
     else:
         log("Not rebooting (--no-reboot). Power-cycle manually to boot stock.")
     return 0
