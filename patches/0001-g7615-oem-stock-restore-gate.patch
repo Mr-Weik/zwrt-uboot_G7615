@@ -1,12 +1,12 @@
 diff --git a/board/zte/zx27913x/httpd_recovery.c b/board/zte/zx27913x/httpd_recovery.c
-index be2137df..9df3df5f 100644
+index be2137df..6a530160 100644
 --- a/board/zte/zx27913x/httpd_recovery.c
 +++ b/board/zte/zx27913x/httpd_recovery.c
 @@ -13,6 +13,7 @@
   *   - 33 REST Endpoints powering 6 Editable Workbenches:
   *       System/Logs/NetCfg: `/`, `/status`, `/net-cfg`, `/psci-probe`, `/logs/poll`, `/logs/clear`,
   *                           `/boot-ctrl`, `/verify-boot`, `/reboot`
-+ *       OEM restore gate  : `/oem-unlock` (ephemeral, SHA-256-bound mtd1 + stock low-flash write), `/oem-lock`
++ *       OEM restore gate  : `/oem-unlock` (ephemeral, SHA-256-bound full-stock-restore write incl. chip-tail skip margin), `/oem-lock`
   *       Firmware/RAM/Slots: `/upload` (192 MiB @ 0x91000000), `/flash-combo`, `/boot-ram`,
   *                           `/flash-write`, `/flash-erase`, `/set-ip`, `/uboot-update`
   *       Dual Env Editor   : `/env/list`, `/env/set` (single & bulk), `/env/unset`, `/env/reset`,
@@ -97,7 +97,7 @@ index be2137df..9df3df5f 100644
  			memset(&g_flash_job, 0, sizeof(g_flash_job));
  			g_flash_job.job_id  = prev_id;
 diff --git a/board/zte/zx27913x/zx27913x.h b/board/zte/zx27913x/zx27913x.h
-index ff1a368c..6ae17781 100644
+index ff1a368c..55dfc59d 100644
 --- a/board/zte/zx27913x/zx27913x.h
 +++ b/board/zte/zx27913x/zx27913x.h
 @@ -301,6 +301,31 @@ u32  zx_spifc_total_blks(void);
@@ -132,8 +132,16 @@ index ff1a368c..6ae17781 100644
  void zx_spifc_set_bootmeta_unlock(bool en);
  /* Optional SR1010 external Stage-2 RO protection & AES-128-ECB FIT boot */
  #ifndef BOARD_SR1010_AES_FIT
+@@ -363,6 +388,7 @@ struct zx_raw_flash_ctx {
+ 	u32       seg_idx;
+ 	u32       cur_blk;
+ 	u32       end_blk;
++	u32       clean_end_blk;
+ 	const u8 *data;
+ 	u32       len;
+ 	u32       written;
 diff --git a/board/zte/zx27913x/zx27913x_spifc_nand.c b/board/zte/zx27913x/zx27913x_spifc_nand.c
-index a6bb7529..6d57b653 100644
+index a6bb7529..88c722cc 100644
 --- a/board/zte/zx27913x/zx27913x_spifc_nand.c
 +++ b/board/zte/zx27913x/zx27913x_spifc_nand.c
 @@ -28,6 +28,93 @@
@@ -230,25 +238,83 @@ index a6bb7529..6d57b653 100644
  #define SFC_VER           0x00
  #define SFC_START         0x04
  #define SFC_EN            0x08
-@@ -393,6 +480,9 @@ noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
+@@ -393,6 +480,13 @@ noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
  
  	if (!len)
  		return false;
 +	/* OEM restore gate: allow only the stock low-flash windows while unlocked */
 +	if (g_oem_restore_unlocked && zx_oem_restore_low_range(flash_off, len))
 +		return true;
++	/* OEM restore gate: while unlocked the write ceiling lifts to the whole chip
++	 * so skip-bad sequential placement can flow past the fence into the chip tail */
++	if (g_oem_restore_unlocked)
++		fence_end = ZWRT_FLASH_TOTAL;
  	if (flash_off < BOARD_FENCE_START || flash_off >= fence_end ||
  	    len > (fence_end - flash_off))
  		return false;
-@@ -432,6 +522,11 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
+@@ -432,6 +526,11 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
  			  addr >= g_bm_unlock_min_page && addr < g_bm_unlock_max_page);
  	bool in_cfg_pool = false;
  
-+	/* OEM restore gate: permit PROG/ERASE on stock low-flash pages while unlocked */
++	/* OEM restore gate: permit PROG/ERASE on all chip pages while unlocked */
 +	if (g_oem_restore_unlocked &&
-+	    addr < (BOARD_FENCE_START / SPINAND_PAGE_SIZE))
++	    addr < (ZWRT_FLASH_TOTAL / SPINAND_PAGE_SIZE))
 +		return true;
 +
  #if ZWRT_USE_MTD1_CFG_POOL
  	if (g_cfg_pool_unlock) {
  		u32 cmin = ZWRT_CFG_POOL_OFF / SPINAND_PAGE_SIZE;
+@@ -1864,6 +1963,16 @@ noinline int zx_nand_raw_ctx_init(struct zx_raw_flash_ctx *ctx, u32 part_off, u3
+ 	ctx->written      = 0;
+ 	ctx->tail_clean   = tail_clean;
+ 	ctx->total_blks   = ctx->end_blk - ctx->cur_blk;
++	ctx->clean_end_blk = ctx->end_blk;
++	if (g_oem_restore_unlocked) {
++		u32 want = ctx->end_blk + 8U;   /* skip-bad placement margin */
++		u32 cap  = ZWRT_FLASH_TOTAL / SPINAND_BLK_SIZE;
++
++		if (want > cap)
++			want = cap;
++		if (want > ctx->end_blk)
++			ctx->end_blk = want;
++	}
+ 	return 0;
+ #endif
+ }
+@@ -1901,6 +2010,16 @@ int zx_nand_raw_concat_ctx_init(struct zx_raw_flash_ctx *ctx, const u8 *data, u3
+ 	ctx->seg_idx          = 0;
+ 	ctx->cur_blk          = ctx->seg_offs[0] / SPINAND_BLK_SIZE;
+ 	ctx->end_blk          = (ctx->seg_offs[0] + ctx->seg_sizes[0]) / SPINAND_BLK_SIZE;
++	ctx->clean_end_blk    = ctx->end_blk;
++	if (g_oem_restore_unlocked) {
++		u32 want = ctx->end_blk + 8U;   /* skip-bad placement margin */
++		u32 cap  = ZWRT_FLASH_TOTAL / SPINAND_BLK_SIZE;
++
++		if (want > cap)
++			want = cap;
++		if (want > ctx->end_blk)
++			ctx->end_blk = want;
++	}
+ 	ctx->data             = data;
+ 	ctx->len              = len;
+ 	ctx->tail_clean       = true;
+@@ -1929,6 +2048,7 @@ noinline int zx_nand_raw_ctx_step(struct zx_raw_flash_ctx *ctx)
+ 				ctx->cur_blk = ctx->seg_offs[ctx->seg_idx] / SPINAND_BLK_SIZE;
+ 				ctx->end_blk = (ctx->seg_offs[ctx->seg_idx] +
+ 						ctx->seg_sizes[ctx->seg_idx]) / SPINAND_BLK_SIZE;
++				ctx->clean_end_blk = ctx->end_blk;
+ 			}
+ 			continue;
+ 		}
+@@ -2007,6 +2127,11 @@ noinline int zx_nand_raw_ctx_step(struct zx_raw_flash_ctx *ctx)
+ 			ctx->done_blks = ctx->total_blks;
+ 			return 0;
+ 		}
++		/* tail-clean never crosses into the OEM-unlocked skip margin */
++		if (ctx->cur_blk >= ctx->clean_end_blk) {
++			ctx->done_blks = ctx->total_blks;
++			return 0;
++		}
+ 
+ 		zx_wdt_pet_all();
+ 		if (!zx_spifc_block_is_bad(ctx->cur_blk)) {

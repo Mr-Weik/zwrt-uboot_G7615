@@ -59,12 +59,19 @@ import uuid
 ERASE_BLK = 0x20000  # 128 KiB
 
 # (name, file, flash_off, erase_len, expected_md5)
+# Order note: the U-Boot raw writer places data sequentially, skipping factory-bad
+# blocks; the tail of a partition therefore spills into the head of the NEXT flash
+# window.  A partition with bad blocks inside its window must be written BEFORE the
+# partition that follows it, so the spill gets repaired by that partition's own write.
+#   framework  (2 bad @ 0x08340/0x08380) spills into framework1  -> framework first
+#   kernel1    (1 bad  @ 0x01740)        spills into kernel2     -> kernel1 first
+#   plugin_data(3 bad)                   spills into chip tail   -> nothing follows
 STEPS = [
-    ("plugin_data",    "mtd11-plugin.bin",    0x09700000, 0x06800000, "4c2b477612bd8d21c050886b6acf6737"),
-    ("framework1",     "mtd7-framework1.bin", 0x08700000, 0x01000000, "e19a15949c476421958b3ea135bebd12"),
-    ("kernel2",        "mtd10-kernel2.bin",   0x04700000, 0x03000000, "94388247c3fcad9de100d2aadb0d293e"),
-    ("kernel1",        "mtd9-kernel1.bin",    0x01700000, 0x03000000, "fd2ecd5e1c582f7a5398f1df97c92286"),
     ("framework",      "mtd6-framework.bin",  0x07700000, 0x01000000, "8e066d07bee65d70f67e40c69f3c55bb"),
+    ("framework1",     "mtd7-framework1.bin", 0x08700000, 0x01000000, "e19a15949c476421958b3ea135bebd12"),
+    ("kernel1",        "mtd9-kernel1.bin",    0x01700000, 0x03000000, "fd2ecd5e1c582f7a5398f1df97c92286"),
+    ("kernel2",        "mtd10-kernel2.bin",   0x04700000, 0x03000000, "94388247c3fcad9de100d2aadb0d293e"),
+    ("plugin_data",    "mtd11-plugin.bin",    0x09700000, 0x06800000, "4c2b477612bd8d21c050886b6acf6737"),
     ("dbus",           "mtd8-dbus.bin",       0x01500000, 0x00200000, "75df176beb6392a21362bc678528d2cd"),
     ("usercfg",        "mtd5-usercfg.bin",    0x00d00000, 0x00800000, "1d597f84a98af941240a8bc760082d69"),
     ("wlan",           "mtd4-wlan.bin",       0x00900000, 0x00400000, "3cd6c48c676357f8228bbfb643f53592"),
@@ -243,11 +250,15 @@ def flash_and_wait(host, label, data, off, max_len):
 def verify_region(host, label, expected, off, max_len):
     """Read back via /dump and compare with the logical backup image.
 
-    /dump returns the compacted stream of good erase blocks, so its length can
-    be smaller than the erase window when the partition has bad blocks.  The
-    missing trailing blocks are expected to be unmapped padding and are skipped.
+    /dump returns the compacted stream of good erase blocks.  With the skip-bad
+    sequential writer the data of a partition can spill past its own window, so
+    the dump window is extended by a 1 MiB margin (capped at the chip end) and
+    the comparison tolerates extra trailing bytes beyond the image size.
     """
-    path = "/dump?off=0x%x&len=0x%x" % (off, max_len)
+    dump_len = max_len + 0x100000  # margin covering skip-bad spill placement
+    if off + dump_len > 0x10000000:
+        dump_len = 0x10000000 - off
+    path = "/dump?off=0x%x&len=0x%x" % (off, dump_len)
     url = "http://%s%s" % (host, path)
     log("[%s] verifying via %s ..." % (label, path))
     req = urllib.request.Request(url, headers={"Connection": "close"}, method="GET")
@@ -264,8 +275,8 @@ def verify_region(host, label, expected, off, max_len):
             if cl_s is None:
                 raise RestoreError("%s: /dump has no Content-Length" % label)
             cl = int(cl_s)
-            if cl > exp_len:
-                raise RestoreError("%s: /dump returned %d bytes, more than image %d bytes"
+            if cl > exp_len and (cl - exp_len) % ERASE_BLK != 0:
+                raise RestoreError("%s: /dump returned %d bytes (not block-aligned overshoot beyond image %d bytes)"
                                    % (label, cl, exp_len))
             if cl < exp_len and (exp_len - cl) % ERASE_BLK != 0:
                 raise RestoreError("%s: /dump returned %d bytes (not block-aligned shortfall from %d)"
@@ -276,7 +287,7 @@ def verify_region(host, label, expected, off, max_len):
                     break
                 if done + len(chunk) > cl:
                     chunk = chunk[:cl - done]
-                exp_chunk = expected[done:done + len(chunk)]
+                exp_chunk = expected[done:done + len(chunk)]  # tail beyond image ignored
                 if chunk != exp_chunk:
                     for i, (b, e) in enumerate(zip(chunk, exp_chunk)):
                         if b != e:
@@ -296,11 +307,16 @@ def verify_region(host, label, expected, off, max_len):
     if bad:
         raise RestoreError("%s: VERIFY MISMATCH: %d bytes differ, first at 0x%x (got 0x%02x, want 0x%02x)"
                            % (label, bad, first_bad, first_got, expected[first_bad]))
-    tail_missing = exp_len - cl
-    log("[%s] verify OK: %d/%d bytes match%s (%.1fs)"
-        % (label, cl, exp_len,
+    if done > exp_len:
+        done = exp_len
+    tail_missing = exp_len - done
+    extra = cl - exp_len if cl > exp_len else 0
+    log("[%s] verify OK: %d/%d bytes match%s%s (%.1fs)"
+        % (label, min(cl, exp_len), exp_len,
            "" if not tail_missing else
            " (%d trailing block(s) unmapped after bad blocks, skipped)" % (tail_missing // ERASE_BLK),
+           "" if extra <= 0 else
+           " (+%d spill/margin block(s) after image, ignored)" % (extra // ERASE_BLK),
            time.time() - t0))
 
 
