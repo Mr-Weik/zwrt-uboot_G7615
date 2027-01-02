@@ -1,0 +1,195 @@
+diff --git a/board/zte/zx27913x/httpd_recovery.c b/board/zte/zx27913x/httpd_recovery.c
+index be2137df..820b3e81 100644
+--- a/board/zte/zx27913x/httpd_recovery.c
++++ b/board/zte/zx27913x/httpd_recovery.c
+@@ -13,6 +13,7 @@
+  *   - 33 REST Endpoints powering 6 Editable Workbenches:
+  *       System/Logs/NetCfg: `/`, `/status`, `/net-cfg`, `/psci-probe`, `/logs/poll`, `/logs/clear`,
+  *                           `/boot-ctrl`, `/verify-boot`, `/reboot`
++ *       OEM restore gate  : `/oem-unlock` (ephemeral, SHA-256-bound mtd1 write), `/oem-lock`
+  *       Firmware/RAM/Slots: `/upload` (192 MiB @ 0x91000000), `/flash-combo`, `/boot-ram`,
+  *                           `/flash-write`, `/flash-erase`, `/set-ip`, `/uboot-update`
+  *       Dual Env Editor   : `/env/list`, `/env/set` (single & bulk), `/env/unset`, `/env/reset`,
+@@ -1968,7 +1969,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
+ 
+ 		snprintf(out, sizeof(out),
+ 			 "{\"board\":\"" BOARD_BANNER_NAME " (" BOARD_MODEL ")\",\"version\":\"" PLAIN_VERSION "\",\"build_time\":\"" U_BOOT_DATE " " U_BOOT_TIME " " U_BOOT_TZ "\","
+-			 "\"probe_ro\":%s,\"flash_busy\":%s,\"layout\":\"%s\",\"recovery_reason\":\"%s\","
++			 "\"probe_ro\":%s,\"oem_restore\":{\"unlocked\":%s,\"sha256\":\"%s\"},\"flash_busy\":%s,\"layout\":\"%s\",\"recovery_reason\":\"%s\","
+ 			 "\"ip\":\"%u.%u.%u.%u\",\"http_reqs\":%u,\"arp\":%u,\"icmp\":%u,\"dhcp\":%u,"
+ 			 "\"dns\":%u,\"net_abort\":%u,\"telnet_conns\":%u,"
+ 			 "\"net_services\":{\"dhcpd\":%s,\"dnsd\":%s,\"dns_domain\":\"%s\",\"telnetd\":%s,"
+@@ -1990,6 +1991,7 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
+ 			 "\"last_upload\":{\"name\":\"%s\",\"size\":%u,\"addr\":\"0x%08lx\","
+ 			 "\"sha256\":\"%s\",\"kind\":\"%s\",\"bundle_valid\":%s,\"desc\":\"%s\"},\"leases\":[",
+ 			 jb(IS_ENABLED(CONFIG_ZWRT_PROBE_EDITION)),
++			 jb(zx_oem_restore_unlocked()), zx_oem_restore_sha256(),
+ 			 jb(g_flash_job.active),
+ 			 zwpt_active_layout_name(), zwbm_get_reason(),
+ 			 ipb[0], ipb[1], ipb[2], ipb[3],
+@@ -2222,6 +2224,40 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
+ 		return;
+ 	}
+ 
++	/* 7a. OEM stock-firmware restore gate (/oem-unlock, /oem-lock)
++	 * Ephemeral (RAM only, reset clears it) unlock of the stock mtd1 window
++	 * 0x00000000..BOARD_MTD1_SIZE.  The unlock is bound to the SHA-256 of the
++	 * exact mtd1 image that /flash-write may then burn at off=0&max=BOARD_MTD1_SIZE. */
++	if (route_is(is_post, path, "/oem-unlock")) {
++		char sha[80] = "";
++		int ret;
++
++		if (!req_confirm_word(s, "RESTORE-OEM"))
++			return;
++		if (!req_param("sha256", sha, sizeof(sha)) || strlen(sha) != 64U) {
++			http_json_err(s, 400, "sha256 (64 lowercase hex) required");
++			return;
++		}
++		ret = zx_oem_restore_unlock(sha);
++		if (ret) {
++			http_json_err(s, 400, "bad sha256 (64 lowercase hex expected)");
++			return;
++		}
++		oplog_add("OEM", "restore gate UNLOCKED for mtd1 0x0..0x%x (sha256=%.8s...)",
++			  (u32)BOARD_MTD1_SIZE, sha);
++		http_json_okf(s,
++			"{\"ok\":true,\"oem_unlock\":true,\"off\":\"0x%08x\",\"max\":\"0x%08x\","
++			"\"sha256\":\"%s\",\"ephemeral\":true}\n",
++			0U, (u32)BOARD_MTD1_SIZE, zx_oem_restore_sha256());
++		return;
++	}
++	if (route_is(is_post, path, "/oem-lock")) {
++		zx_oem_restore_lock();
++		oplog_add("OEM", "restore gate LOCKED");
++		http_json_okf(s, "{\"ok\":true,\"oem_unlock\":false}\n");
++		return;
++	}
++
+ 	/* 7. Stock Stage-2 Flash Env Inspector & 128 KiB CRC32 Signer (/env/stock, /env/export-stock, /env/download-staged) */
+ 	if (route_is(is_get, path, "/env/stock")) {
+ 		u8 *scratch = (u8 *)ZWRT_DUMP_SCRATCH_ADDR;
+@@ -3071,6 +3107,25 @@ static noinline void handle_http_request(struct tcp_slot *s, const char *method,
+ 			   req_param("max", max_s, sizeof(max_s))) {
+ 			u32 o = parse_u32_auto(off_s), m = parse_u32_auto(max_s);
+ 
++			if (o < BOARD_FENCE_START) {
++				if (!zx_oem_restore_unlocked()) {
++					http_json_statusf(s, "403 Forbidden",
++						"{\"ok\":false,\"error\":\"FENCE_BLOCKED\",\"hint\":\"POST /oem-unlock first\"}\n");
++					return;
++				}
++				if (o != 0U || m != BOARD_MTD1_SIZE) {
++					http_json_err(s, 400, "oem unlock only permits off=0 and max=mtd1 size");
++					return;
++				}
++				if (g_up.size != BOARD_MTD1_SIZE ||
++				    strcmp(g_up.sha256_hex, zx_oem_restore_sha256())) {
++					http_json_statusf(s, "403 Forbidden",
++						"{\"ok\":false,\"error\":\"OEM_SHA_MISMATCH\",\"upload_sha256\":\"%s\"}\n",
++						g_up.sha256_hex);
++					return;
++				}
++			}
++
+ 			strlcpy(tgt, "custom", sizeof(tgt));
+ 			memset(&g_flash_job, 0, sizeof(g_flash_job));
+ 			g_flash_job.job_id  = prev_id;
+diff --git a/board/zte/zx27913x/zx27913x.h b/board/zte/zx27913x/zx27913x.h
+index ff1a368c..ff2b6921 100644
+--- a/board/zte/zx27913x/zx27913x.h
++++ b/board/zte/zx27913x/zx27913x.h
+@@ -301,6 +301,12 @@ u32  zx_spifc_total_blks(void);
+ u32  zx_spifc_bbt_guard_off(void);
+ bool zx_spifc_range_is_writable(u32 flash_off, u32 len);
+ bool zx_nand_page_is_fenced_writable(u32 page);
++
++/* OEM stock-firmware restore gate: ephemeral unlock for mtd1 (0..BOARD_MTD1_SIZE), bound to a SHA-256 */
++bool zx_oem_restore_unlocked(void);
++const char *zx_oem_restore_sha256(void);
++int zx_oem_restore_unlock(const char *sha256_hex);
++void zx_oem_restore_lock(void);
+ void zx_spifc_set_bootmeta_unlock(bool en);
+ /* Optional SR1010 external Stage-2 RO protection & AES-128-ECB FIT boot */
+ #ifndef BOARD_SR1010_AES_FIT
+diff --git a/board/zte/zx27913x/zx27913x_spifc_nand.c b/board/zte/zx27913x/zx27913x_spifc_nand.c
+index a6bb7529..28775561 100644
+--- a/board/zte/zx27913x/zx27913x_spifc_nand.c
++++ b/board/zte/zx27913x/zx27913x_spifc_nand.c
+@@ -28,6 +28,54 @@
+ #include <asm/io.h>
+ #include "zx27913x.h"
+ 
++/*
++ * OEM stock-firmware restore gate (G7615 V1, ZX279132)
++ *
++ * Normally 0x00000000..BOARD_FENCE_START (13 MiB) is hard-locked by the
++ * software fence AND by the SPI-NAND block-lock feature.  Restoring the stock
++ * ZTE boot chain needs to write mtd1 (0x00000000..BOARD_MTD1_SIZE, 3 MiB).
++ *
++ * The gate is opt-in per boot (RAM only, cleared by reset), and is bound to
++ * the SHA-256 of the exact mtd1 image that httpd is allowed to write.  It is
++ * only enabled through POST /oem-unlock and cleared by POST /oem-lock.
++ */
++static bool g_oem_restore_unlocked;
++static char g_oem_restore_sha256[65];
++
++bool zx_oem_restore_unlocked(void)
++{
++	return g_oem_restore_unlocked;
++}
++
++const char *zx_oem_restore_sha256(void)
++{
++	return g_oem_restore_sha256;
++}
++
++int zx_oem_restore_unlock(const char *sha256_hex)
++{
++	u32 i;
++
++	if (!sha256_hex || strlen(sha256_hex) != 64U)
++		return -EINVAL;
++	for (i = 0; i < 64U; i++) {
++		char c = sha256_hex[i];
++
++		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++			return -EINVAL;
++	}
++	memcpy(g_oem_restore_sha256, sha256_hex, 64U);
++	g_oem_restore_sha256[64] = '\0';
++	g_oem_restore_unlocked = true;
++	return 0;
++}
++
++void zx_oem_restore_lock(void)
++{
++	g_oem_restore_unlocked = false;
++	g_oem_restore_sha256[0] = '\0';
++}
++
+ #define SFC_VER           0x00
+ #define SFC_START         0x04
+ #define SFC_EN            0x08
+@@ -393,6 +441,10 @@ noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
+ 
+ 	if (!len)
+ 		return false;
++	/* OEM restore gate: allow only the stock mtd1 window while unlocked */
++	if (g_oem_restore_unlocked && flash_off < BOARD_MTD1_SIZE &&
++	    len <= (BOARD_MTD1_SIZE - flash_off))
++		return true;
+ 	if (flash_off < BOARD_FENCE_START || flash_off >= fence_end ||
+ 	    len > (fence_end - flash_off))
+ 		return false;
+@@ -432,6 +484,11 @@ bool zx_nand_page_is_fenced_writable(u32 addr)
+ 			  addr >= g_bm_unlock_min_page && addr < g_bm_unlock_max_page);
+ 	bool in_cfg_pool = false;
+ 
++	/* OEM restore gate: permit PROG/ERASE on stock mtd1 pages while unlocked */
++	if (g_oem_restore_unlocked &&
++	    addr < (BOARD_MTD1_SIZE / SPINAND_PAGE_SIZE))
++		return true;
++
+ #if ZWRT_USE_MTD1_CFG_POOL
+ 	if (g_cfg_pool_unlock) {
+ 		u32 cmin = ZWRT_CFG_POOL_OFF / SPINAND_PAGE_SIZE;
